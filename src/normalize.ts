@@ -40,6 +40,7 @@ const HOMOGLYPHS: Record<string, string> = {
   а: "a", в: "b", е: "e", ё: "e", к: "k", м: "m", н: "h", о: "o", р: "p", с: "c", т: "t", у: "y", х: "x",
   і: "i", ї: "i", ј: "j", ѕ: "s", ԁ: "d", ԛ: "q", ԝ: "w", һ: "h", ӏ: "l", ɡ: "g", ɩ: "i", ı: "i",
   α: "a", β: "b", ε: "e", ι: "i", κ: "k", ν: "v", ο: "o", ρ: "p", τ: "t", υ: "u", χ: "x", ω: "w",
+  Η: "h", Ζ: "z", Μ: "m", Ν: "n", Υ: "y",
   "‘": "'", "’": "'", "‚": "'", "‛": "'", "′": "'",
   "“": '"', "”": '"', "„": '"', "″": '"',
   "‐": "-", "‑": "-", "‒": "-", "–": "-", "—": "-", "−": "-",
@@ -133,10 +134,12 @@ export function normalize(input: string): Normalized {
 function fold(ch: string): string {
   const direct = HOMOGLYPHS[ch] ?? HOMOGLYPHS[ch.toLowerCase()];
   if (direct !== undefined) return direct;
-  let out = ch.normalize("NFKD").replace(COMBINING, "").toLowerCase();
-  if (out.length === 0) return "";
-  if (out.length === 1) return HOMOGLYPHS[out] ?? out;
-  out = Array.from(out, (c) => HOMOGLYPHS[c] ?? c).join("");
+  const stripped = ch.normalize("NFKD").replace(COMBINING, "");
+  if (stripped.length === 0) return "";
+  if (stripped.length === 1) {
+    return HOMOGLYPHS[stripped] ?? HOMOGLYPHS[stripped.toLowerCase()] ?? stripped.toLowerCase();
+  }
+  const out = Array.from(stripped, (c) => HOMOGLYPHS[c] ?? HOMOGLYPHS[c.toLowerCase()] ?? c.toLowerCase()).join("");
   // NFKD can expand characters into whitespace (e.g. U+00A0 -> " "); keep that as a space.
   return out.replace(/\s+/gu, " ");
 }

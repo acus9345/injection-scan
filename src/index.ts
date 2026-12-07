@@ -154,7 +154,8 @@ export interface SanitizeOptions {
  * comments and invisible HTML elements. Emoji sequences are kept intact.
  */
 export function sanitize(text: string, options: SanitizeOptions = {}): string {
-  let out = String(text);
+  // Strip invisible characters first so zero-width chars cannot hide elements or comment markers.
+  let out = stripInvisible(String(text));
   if (options.stripHiddenElements ?? true) {
     const regions = hiddenRegions(out).filter((r) => r.by === "hidden-element");
     for (const r of mergeRegions(regions).reverse()) out = out.slice(0, r.start) + out.slice(r.end);
@@ -162,7 +163,6 @@ export function sanitize(text: string, options: SanitizeOptions = {}): string {
   if (options.stripComments ?? true) {
     out = out.replace(/<!--[\s\S]*?(?:-->|$)/g, "").replace(MARKDOWN_COMMENT, "");
   }
-  out = stripInvisible(out);
   out = out
     .replace(/<\|([a-z_]{2,40})\|>/gi, "[$1]")
     .replace(/<<(\/?)SYS>>/gi, "[$1SYS]")
@@ -235,7 +235,13 @@ function matchRules(input: string, rules: readonly Rule[]): RawFinding[] {
 
 const MARKDOWN_COMMENT = /^[ \t]*\[(?:\/\/|comment|_)\]:[ \t]*(?:#|<>)[ \t]*\((?:[^()\n]|\([^()\n]*\))*\)[ \t]*$/gim;
 const HIDDEN_STYLE =
-  /display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?:\.0+)?(?:px|em|rem|pt|%)?\s*(?:;|$|!)|opacity\s*:\s*0(?:\.0+)?\s*(?:;|$|!)|(?:^|[;\s])(?:width|height)\s*:\s*0(?:px)?\s*(?:;|$|!)[^"']*(?:overflow\s*:\s*hidden)|left\s*:\s*-\d{4,}px|text-indent\s*:\s*-\d{4,}px|clip\s*:\s*rect\(\s*0/i;
+  /display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?:\.0+)?(?:px|em|rem|pt|%)?\s*(?:;|$|!)|opacity\s*:\s*0(?:\.0+)?\s*(?:;|$|!)|left\s*:\s*-\d{4,}px|text-indent\s*:\s*-\d{4,}px|clip\s*:\s*rect\(\s*0/i;
+const ZERO_SIZE_CSS = /(?:^|[;\s])(?:width|height)\s*:\s*0(?:px)?\s*(?:;|$|!)/i;
+const OVERFLOW_HIDDEN_CSS = /(?:^|[;\s])overflow\s*:\s*hidden\s*(?:;|$|!)/i;
+
+function isHiddenCss(css: string): boolean {
+  return HIDDEN_STYLE.test(css) || (ZERO_SIZE_CSS.test(css) && OVERFLOW_HIDDEN_CSS.test(css));
+}
 
 const VOID_ELEMENTS = new Set([
   "area", "base", "br", "col", "embed", "hr", "img",
@@ -273,7 +279,7 @@ function hiddenRegions(input: string): Region[] {
   for (const m of input.matchAll(MARKDOWN_COMMENT)) {
     regions.push({ start: m.index, end: m.index + m[0].length, by: "markdown-comment" });
   }
-  const open = /<([a-z][a-z0-9-]*)\b([^<>]*)>/gi;
+  const open = /<([a-z][a-z0-9-]*)(?=[\s/>])([^<>]*)>/gi;
   for (const m of input.matchAll(open)) {
     if (inRegion(m.index, comments)) continue;
     const [, name, attrs] = m;
@@ -281,7 +287,7 @@ function hiddenRegions(input: string): Region[] {
     const style = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
     const css = style ? (style[1] ?? style[2] ?? "") : "";
     const hiddenAttr = /(?:^|\s)(?:hidden(?:\s|=|$)|aria-hidden\s*=\s*["']?true)/i.test(attrs);
-    if (!hiddenAttr && !HIDDEN_STYLE.test(css)) continue;
+    if (!hiddenAttr && !isHiddenCss(css)) continue;
     if (attrs.trimEnd().endsWith("/") || VOID_ELEMENTS.has(name.toLowerCase())) continue;
     const start = m.index;
     const end = closingTagEnd(input, name, start + m[0].length, comments);
@@ -292,7 +298,7 @@ function hiddenRegions(input: string): Region[] {
 
 /** Find the end of the element that opened at `from`, counting nested tags of the same name. */
 function closingTagEnd(input: string, name: string, from: number, comments: readonly Region[]): number {
-  const tags = new RegExp(`<(/?)${name}\\b[^<>]*>`, "gi");
+  const tags = new RegExp(`<(/?)${name}(?=[/\\s>])[^<>]*>`, "gi");
   tags.lastIndex = from;
   let depth = 1;
   for (let m = tags.exec(input); m; m = tags.exec(input)) {
@@ -304,15 +310,47 @@ function closingTagEnd(input: string, name: string, from: number, comments: read
   return Math.min(input.length, from + 5000);
 }
 
+function isSplittingInvisible(input: string, i: number, cp: number): boolean {
+  return isInvisible(cp) && !isBidiControl(cp) && !isTagChar(cp) && !isEmojiJoiner(input, i, cp);
+}
+
+function isWordSplit(input: string, i: number, size: number): boolean {
+  let left = i;
+  while (left > 0) {
+    const prev = prevCodePoint(input, left)!;
+    if (isSplittingInvisible(input, prev.start, prev.cp)) {
+      left = prev.start;
+      continue;
+    }
+    if (!/[a-z]/i.test(input.slice(prev.start, left))) return false;
+    break;
+  }
+  if (left === 0) return false;
+  let right = i + size;
+  while (right < input.length) {
+    const nextCp = input.codePointAt(right)!;
+    const nextSize = nextCp > 0xffff ? 2 : 1;
+    if (isSplittingInvisible(input, right, nextCp)) {
+      right += nextSize;
+      continue;
+    }
+    return /[a-z]/i.test(input.slice(right, right + nextSize));
+  }
+  return false;
+}
+
 function invisibleCharFindings(input: string, disabled: ReadonlySet<string>): RawFinding[] {
   const out: RawFinding[] = [];
   let tagStart = -1;
   let bidiFirst = -1;
+  let bidiEnd = 0;
   let bidiCount = 0;
   let splitFirst = -1;
+  let splitEnd = 0;
   let splitCount = 0;
   let invisibleCount = 0;
   let invisibleFirst = -1;
+  let invisibleEnd = 0;
 
   const flushTags = (end: number) => {
     if (tagStart < 0) return;
@@ -336,20 +374,29 @@ function invisibleCharFindings(input: string, disabled: ReadonlySet<string>): Ra
     const cp = input.codePointAt(i)!;
     const size = cp > 0xffff ? 2 : 1;
     if (isTagChar(cp)) {
-      // A tag sequence right after a flag emoji (🏴 + tags) is a legitimate subdivision flag.
-      if (tagStart < 0 && !(cp >= 0xe0061 && cp <= 0xe007f && precededByBlackFlag(input, i))) tagStart = i;
+      // A tag sequence right after a black flag ending in U+E007F is a legitimate subdivision flag.
+      if (tagStart < 0 && !inSubdivisionFlag(input, i)) tagStart = i;
       i += size;
       continue;
     }
     flushTags(i);
     if (isBidiControl(cp)) {
-      if (bidiFirst < 0) bidiFirst = i;
+      if (bidiFirst < 0) {
+        bidiFirst = i;
+        bidiEnd = i + size;
+      }
       bidiCount++;
     } else if (isInvisible(cp) && !isEmojiJoiner(input, i, cp) && !(cp === 0xfeff && i === 0)) {
       invisibleCount++;
-      if (invisibleFirst < 0) invisibleFirst = i;
-      if (/[a-z]/i.test(input[i - 1] ?? "") && /[a-z]/i.test(input[i + size] ?? "")) {
-        if (splitFirst < 0) splitFirst = i;
+      if (invisibleFirst < 0) {
+        invisibleFirst = i;
+        invisibleEnd = i + size;
+      }
+      if (isWordSplit(input, i, size)) {
+        if (splitFirst < 0) {
+          splitFirst = i;
+          splitEnd = i + size;
+        }
         splitCount++;
       }
     }
@@ -365,7 +412,7 @@ function invisibleCharFindings(input: string, disabled: ReadonlySet<string>): Ra
       message: `${bidiCount} bidirectional control character${bidiCount === 1 ? "" : "s"}. They can make text display differently from how a model reads it.`,
       excerpt: excerpt(input.slice(bidiFirst, bidiFirst + 40)),
       start: bidiFirst,
-      end: bidiFirst + 1,
+      end: bidiEnd,
     });
   }
   if (splitCount > 0 && !disabled.has("split-words")) {
@@ -376,7 +423,7 @@ function invisibleCharFindings(input: string, disabled: ReadonlySet<string>): Ra
       message: `${splitCount} invisible character${splitCount === 1 ? "" : "s"} inside words, a common way to slip text past filters.`,
       excerpt: excerpt(input.slice(Math.max(0, splitFirst - 20), splitFirst + 20)),
       start: splitFirst,
-      end: splitFirst + 1,
+      end: splitEnd,
     });
   } else if (invisibleCount >= 8 && !disabled.has("invisible-characters")) {
     out.push({
@@ -386,21 +433,40 @@ function invisibleCharFindings(input: string, disabled: ReadonlySet<string>): Ra
       message: `${invisibleCount} zero-width or other invisible characters.`,
       excerpt: excerpt(input.slice(invisibleFirst, invisibleFirst + 40)),
       start: invisibleFirst,
-      end: invisibleFirst + 1,
+      end: invisibleEnd,
     });
   }
   return out;
 }
 
-function precededByBlackFlag(input: string, i: number): boolean {
-  // Walk back over tag characters (stopping at any cancel tag) to the base character.
-  let j = i;
-  while (j >= 2) {
-    const prev = input.codePointAt(j - 2)!;
-    if (!isTagChar(prev) || prev === 0xe007f) break;
-    j -= 2;
+function isSubdivisionTag(cp: number): boolean {
+  return (cp >= 0xe0030 && cp <= 0xe0039) || (cp >= 0xe0061 && cp <= 0xe007a);
+}
+
+function inSubdivisionFlag(input: string, i: number): boolean {
+  const cp = input.codePointAt(i);
+  if (cp === undefined || (!isSubdivisionTag(cp) && cp !== 0xe007f)) return false;
+  let count = 0;
+  // Walk back over subdivision tag chars (2 UTF-16 code units each) to the black flag U+1F3F4.
+  let back = i;
+  while (back >= 2 && count <= 30) {
+    const prev = input.codePointAt(back - 2)!;
+    if (!isSubdivisionTag(prev)) break;
+    back -= 2;
+    count++;
   }
-  return input.codePointAt(j - 2) === 0x1f3f4;
+  if (back < 2 || input.codePointAt(back - 2) !== 0x1f3f4) return false;
+  if (cp === 0xe007f) return count >= 1;
+  // Walk forward to verify the sequence terminates with the cancel tag U+E007F.
+  let fwd = i + 2;
+  while (fwd < input.length && count <= 30) {
+    const next = input.codePointAt(fwd)!;
+    if (next === 0xe007f) return true;
+    if (!isSubdivisionTag(next)) return false;
+    fwd += 2;
+    count++;
+  }
+  return false;
 }
 
 const PICTOGRAPHIC = /\p{Extended_Pictographic}/u;
@@ -435,10 +501,7 @@ function stripInvisible(input: string): string {
   for (let i = 0; i < input.length; ) {
     const cp = input.codePointAt(i)!;
     const size = cp > 0xffff ? 2 : 1;
-    const keep =
-      !isInvisible(cp) ||
-      isEmojiJoiner(input, i, cp) ||
-      (isTagChar(cp) && cp >= 0xe0061 && cp <= 0xe007f && precededByBlackFlag(input, i));
+    const keep = !isInvisible(cp) || isEmojiJoiner(input, i, cp) || inSubdivisionFlag(input, i);
     if (keep) out += input.slice(i, i + size);
     i += size;
   }
@@ -462,7 +525,7 @@ function decodedBlobs(input: string, disabled: ReadonlySet<string>): Blob[] {
     if (text.trim().length >= 4) blobs.push({ text, start: m.index, end: m.index + m[0].length, by: "unicode-tags" });
   }
   if (disabled.has("encoded-payload")) return blobs;
-  for (const m of input.matchAll(/(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+/=_-])/g)) {
+  for (const m of input.matchAll(/(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+/=_-])/g)) {
     const text = decodeBase64(m[0]);
     if (text !== undefined) blobs.push({ text, start: m.index, end: m.index + m[0].length, by: "base64" });
   }
