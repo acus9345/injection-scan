@@ -2,10 +2,20 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-07
+
+### Fixed
+- Fix uppercase Greek homoglyph folding, strip invisible chars before HTML/comment removal, scan base64 after =, require valid closed subdivision flags, and make hidden-CSS checks order-independent.
+
 ## [0.1.1] - 2026-11-25
 
 ### Fixed
 - Fix maxFindings risk calculation, nested/void/comment HTML sanitization, emoji/black-flag Unicode handling, space-folding normalization, and async stdin reading.
+
+## [0.1.2] - 2026-12-07
+
+### Fixed
+- Fix uppercase Greek homoglyph folding, strip invisible chars before HTML/comment removal, scan base64 after =, require valid closed subdivision flags, and make hidden-CSS checks order-independent.
 
 ## [0.1.0] - 2026-10-18
 
