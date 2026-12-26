@@ -85,7 +85,7 @@ export function scan(text: string, options: ScanOptions = {}): ScanResult {
   const raw: Omit<Finding, "line" | "column">[] = [];
   const hidden = hiddenRegions(input);
 
-  for (const f of matchRules(input, rules)) {
+  for (const f of matchRules(input, rules, maxFindings)) {
     const region = hidden.find((h) => f.start >= h.start && f.end <= h.end);
     raw.push(region ? { ...f, severity: BUMP[f.severity], hiddenBy: region.by } : f);
   }
@@ -109,7 +109,7 @@ export function scan(text: string, options: ScanOptions = {}): ScanResult {
 
   if (decode) {
     for (const blob of decodedBlobs(input, disabled)) {
-      for (const f of matchRules(blob.text, rules)) {
+      for (const f of matchRules(blob.text, rules, maxFindings)) {
         raw.push({
           ...f,
           severity: BUMP[f.severity],
@@ -151,14 +151,21 @@ export interface SanitizeOptions {
  * Remove the hiding places injections use, without touching visible text:
  * invisible and bidi-control characters, Unicode tag characters, chat-template
  * control tokens (`<|im_start|>` becomes `[im_start]`), and by default HTML
- * comments and invisible HTML elements. Emoji sequences are kept intact.
+ * comments and invisible HTML elements. Emoji sequences and the joiners that
+ * Persian, Hindi and similar scripts need are kept intact.
  */
 export function sanitize(text: string, options: SanitizeOptions = {}): string {
   // Strip invisible characters first so zero-width chars cannot hide elements or comment markers.
   let out = stripInvisible(String(text));
   if (options.stripHiddenElements ?? true) {
-    const regions = hiddenRegions(out).filter((r) => r.by === "hidden-element");
-    for (const r of mergeRegions(regions).reverse()) out = out.slice(0, r.start) + out.slice(r.end);
+    let kept = "";
+    let from = 0;
+    for (const r of hiddenRegions(out)) {
+      if (r.by !== "hidden-element") continue;
+      kept += out.slice(from, r.start);
+      from = r.end;
+    }
+    out = kept + out.slice(from);
   }
   if (options.stripComments ?? true) {
     out = out.replace(/<!--[\s\S]*?(?:-->|$)/g, "").replace(MARKDOWN_COMMENT, "");
@@ -202,8 +209,9 @@ export function wrapUntrusted(text: string, options: WrapOptions = {}): string {
 
 type RawFinding = Omit<Finding, "line" | "column">;
 
-function matchRules(input: string, rules: readonly Rule[]): RawFinding[] {
+function matchRules(input: string, rules: readonly Rule[], maxFindings: number): RawFinding[] {
   const out: RawFinding[] = [];
+  const maxPerRule = Math.max(20, maxFindings);
   const norm = normalize(input);
   for (const rule of rules) {
     const flags = new Set([...rule.pattern.flags, "g", ...(rule.raw ? ["i"] : [])]);
@@ -227,7 +235,7 @@ function matchRules(input: string, rules: readonly Rule[]): RawFinding[] {
         start,
         end,
       });
-      if (++count >= 20) break;
+      if (++count >= maxPerRule) break;
     }
   }
   return out;
@@ -254,10 +262,6 @@ interface Region {
   by: HiddenBy;
 }
 
-function inRegion(index: number, regions: readonly Region[]): boolean {
-  return regions.some((r) => index >= r.start && index < r.end);
-}
-
 function mergeRegions(regions: readonly Region[]): Region[] {
   const merged: Region[] = [];
   for (const r of regions) {
@@ -268,6 +272,7 @@ function mergeRegions(regions: readonly Region[]): Region[] {
   return merged;
 }
 
+/** Comments, then hidden elements (nested and overlapping ones merged), each group sorted by position. */
 function hiddenRegions(input: string): Region[] {
   const regions: Region[] = [];
   const comments: Region[] = [];
@@ -279,64 +284,79 @@ function hiddenRegions(input: string): Region[] {
   for (const m of input.matchAll(MARKDOWN_COMMENT)) {
     regions.push({ start: m.index, end: m.index + m[0].length, by: "markdown-comment" });
   }
-  const open = /<([a-z][a-z0-9-]*)(?=[\s/>])([^<>]*)>/gi;
-  for (const m of input.matchAll(open)) {
-    if (inRegion(m.index, comments)) continue;
-    const [, name, attrs] = m;
-    if (!name || attrs === undefined) continue;
-    const style = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
-    const css = style ? (style[1] ?? style[2] ?? "") : "";
-    const hiddenAttr = /(?:^|\s)(?:hidden(?:\s|=|$)|aria-hidden\s*=\s*["']?true)/i.test(attrs);
-    if (!hiddenAttr && !isHiddenCss(css)) continue;
-    if (attrs.trimEnd().endsWith("/") || VOID_ELEMENTS.has(name.toLowerCase())) continue;
-    const start = m.index;
-    const end = closingTagEnd(input, name, start + m[0].length, comments);
-    regions.push({ start, end, by: "hidden-element" });
+
+  // One pass over all tags, with the open elements of each name on a stack, so nested tags stay linear.
+  const hidden: Region[] = [];
+  const open = new Map<string, (Region | undefined)[]>();
+  const tags = /<(\/?)([a-z][a-z0-9-]*)(?=[\s/>])/gi;
+  let comment = 0;
+  for (let m = tags.exec(input); m; m = tags.exec(input)) {
+    while (comment < comments.length && comments[comment]!.end <= m.index) comment++;
+    if (comment < comments.length && m.index >= comments[comment]!.start) continue;
+    const attrsStart = tags.lastIndex;
+    const attrsEnd = tagEnd(input, attrsStart);
+    if (attrsEnd === undefined) continue;
+    const name = m[2]!.toLowerCase();
+    const end = attrsEnd + 1;
+    if (m[1] === "/") {
+      const region = open.get(name)?.pop();
+      if (region) region.end = end;
+    } else if (!VOID_ELEMENTS.has(name)) {
+      const attrs = input.slice(attrsStart, attrsEnd);
+      if (!attrs.trimEnd().endsWith("/")) {
+        const region: Region | undefined = isHiddenElement(attrs)
+          ? { start: m.index, end: Math.min(input.length, end + 5000), by: "hidden-element" }
+          : undefined;
+        if (region) hidden.push(region);
+        const stack = open.get(name);
+        if (stack) stack.push(region);
+        else open.set(name, [region]);
+      }
+    }
+    tags.lastIndex = end;
   }
+  regions.push(...mergeRegions(hidden));
   return regions;
 }
 
-/** Find the end of the element that opened at `from`, counting nested tags of the same name. */
-function closingTagEnd(input: string, name: string, from: number, comments: readonly Region[]): number {
-  const tags = new RegExp(`<(/?)${name}(?=[/\\s>])[^<>]*>`, "gi");
-  tags.lastIndex = from;
-  let depth = 1;
-  for (let m = tags.exec(input); m; m = tags.exec(input)) {
-    if (inRegion(m.index, comments)) continue;
-    if (m[1] === "/") depth--;
-    else if (!m[0].endsWith("/>")) depth++;
-    if (depth === 0) return m.index + m[0].length;
+/** Index of the ">" that closes the tag whose attributes start at `from`. A ">" inside a quoted value doesn't close it. */
+function tagEnd(input: string, from: number): number | undefined {
+  const stop = /[<>"']/g;
+  stop.lastIndex = from;
+  for (let m = stop.exec(input); m; m = stop.exec(input)) {
+    if (m[0] === ">") return m.index;
+    if (m[0] === "<") return undefined;
+    // Only a quote right after "=" opens a value. One that never closes nearby is a stray character.
+    if (!/=\s{0,20}$/.test(input.slice(Math.max(from, m.index - 21), m.index))) continue;
+    const close = input.slice(m.index + 1, m.index + 5000).indexOf(m[0]);
+    if (close >= 0) stop.lastIndex = m.index + close + 2;
   }
-  return Math.min(input.length, from + 5000);
+  return undefined;
+}
+
+function isHiddenElement(attrs: string): boolean {
+  for (const m of attrs.matchAll(/([^\s=/"'>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g)) {
+    const name = m[1]!.toLowerCase();
+    const value = m[2] ?? m[3] ?? m[4] ?? "";
+    if (name === "hidden") return true;
+    if (name === "aria-hidden" && /^\s*true/i.test(value)) return true;
+    if (name === "style" && isHiddenCss(value)) return true;
+  }
+  return false;
 }
 
 function isSplittingInvisible(input: string, i: number, cp: number): boolean {
-  return isInvisible(cp) && !isBidiControl(cp) && !isTagChar(cp) && !isEmojiJoiner(input, i, cp);
+  return isInvisible(cp) && !isBidiControl(cp) && !isTagChar(cp) && !isJoiner(input, i, cp);
 }
 
-function isWordSplit(input: string, i: number, size: number): boolean {
-  let left = i;
-  while (left > 0) {
-    const prev = prevCodePoint(input, left)!;
-    if (isSplittingInvisible(input, prev.start, prev.cp)) {
-      left = prev.start;
-      continue;
-    }
-    if (!/[a-z]/i.test(input.slice(prev.start, left))) return false;
-    break;
+/** Whether the first character at or after `i` that isn't a splitting invisible one is a letter, and where it is. */
+function nextVisible(input: string, i: number): { at: number; letter: boolean } {
+  while (i < input.length) {
+    const cp = input.codePointAt(i)!;
+    if (!isSplittingInvisible(input, i, cp)) return { at: i, letter: /[a-z]/i.test(String.fromCodePoint(cp)) };
+    i += cp > 0xffff ? 2 : 1;
   }
-  if (left === 0) return false;
-  let right = i + size;
-  while (right < input.length) {
-    const nextCp = input.codePointAt(right)!;
-    const nextSize = nextCp > 0xffff ? 2 : 1;
-    if (isSplittingInvisible(input, right, nextCp)) {
-      right += nextSize;
-      continue;
-    }
-    return /[a-z]/i.test(input.slice(right, right + nextSize));
-  }
-  return false;
+  return { at: i, letter: false };
 }
 
 function invisibleCharFindings(input: string, disabled: ReadonlySet<string>): RawFinding[] {
@@ -351,6 +371,9 @@ function invisibleCharFindings(input: string, disabled: ReadonlySet<string>): Ra
   let invisibleCount = 0;
   let invisibleFirst = -1;
   let invisibleEnd = 0;
+  // Whether the last visible character was a letter, and what follows the current run of invisible ones.
+  let afterLetter = false;
+  let next = { at: 0, letter: false };
 
   const flushTags = (end: number) => {
     if (tagStart < 0) return;
@@ -376,6 +399,7 @@ function invisibleCharFindings(input: string, disabled: ReadonlySet<string>): Ra
     if (isTagChar(cp)) {
       // A tag sequence right after a black flag ending in U+E007F is a legitimate subdivision flag.
       if (tagStart < 0 && !inSubdivisionFlag(input, i)) tagStart = i;
+      afterLetter = false;
       i += size;
       continue;
     }
@@ -386,13 +410,17 @@ function invisibleCharFindings(input: string, disabled: ReadonlySet<string>): Ra
         bidiEnd = i + size;
       }
       bidiCount++;
-    } else if (isInvisible(cp) && !isEmojiJoiner(input, i, cp) && !(cp === 0xfeff && i === 0)) {
+      afterLetter = false;
+    } else if (!isInvisible(cp) || isJoiner(input, i, cp)) {
+      afterLetter = /[a-z]/i.test(String.fromCodePoint(cp));
+    } else if (!(cp === 0xfeff && i === 0)) {
       invisibleCount++;
       if (invisibleFirst < 0) {
         invisibleFirst = i;
         invisibleEnd = i + size;
       }
-      if (isWordSplit(input, i, size)) {
+      if (i >= next.at) next = nextVisible(input, i);
+      if (afterLetter && next.letter) {
         if (splitFirst < 0) {
           splitFirst = i;
           splitEnd = i + size;
@@ -496,12 +524,24 @@ function isEmojiJoiner(input: string, i: number, cp: number): boolean {
   return false;
 }
 
+/** Scripts where a zero-width joiner or non-joiner changes how the letters around it look, as in Persian or Hindi. */
+const JOINING_SCRIPT =
+  /[\p{scx=Arab}\p{scx=Syrc}\p{scx=Mong}\p{scx=Deva}\p{scx=Beng}\p{scx=Guru}\p{scx=Gujr}\p{scx=Orya}\p{scx=Taml}\p{scx=Telu}\p{scx=Knda}\p{scx=Mlym}\p{scx=Sinh}\p{scx=Khmr}]/u;
+
+/** Zero-width joiners that belong to the visible text: in emoji sequences, or after a letter of a joining script. */
+function isJoiner(input: string, i: number, cp: number): boolean {
+  if (isEmojiJoiner(input, i, cp)) return true;
+  if (cp !== 0x200c && cp !== 0x200d) return false;
+  const prev = prevCodePoint(input, i);
+  return prev !== undefined && !isInvisible(prev.cp) && JOINING_SCRIPT.test(String.fromCodePoint(prev.cp));
+}
+
 function stripInvisible(input: string): string {
   let out = "";
   for (let i = 0; i < input.length; ) {
     const cp = input.codePointAt(i)!;
     const size = cp > 0xffff ? 2 : 1;
-    const keep = !isInvisible(cp) || isEmojiJoiner(input, i, cp) || inSubdivisionFlag(input, i);
+    const keep = !isInvisible(cp) || isJoiner(input, i, cp) || inSubdivisionFlag(input, i);
     if (keep) out += input.slice(i, i + size);
     i += size;
   }
@@ -556,13 +596,16 @@ function decodeBase64(s: string): string | undefined {
 
 function dedupe(findings: RawFinding[]): RawFinding[] {
   const out: RawFinding[] = [];
-  for (const f of findings) {
-    const overlap = out.find((o) => o.rule === f.rule && f.start < o.end && o.start < f.end);
-    if (overlap) {
+  const last = new Map<string, RawFinding>();
+  for (const f of [...findings].sort((a, b) => a.start - b.start)) {
+    const overlap = last.get(f.rule);
+    if (overlap && f.start < overlap.end) {
       if (RANK[f.severity] > RANK[overlap.severity]) Object.assign(overlap, f);
       continue;
     }
-    out.push({ ...f });
+    const kept = { ...f };
+    last.set(f.rule, kept);
+    out.push(kept);
   }
   return out;
 }

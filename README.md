@@ -98,7 +98,7 @@ Shorthand for `scan(text, options).flagged`.
 
 ### `sanitize(text, options?)`
 
-Removes the places injections hide without touching visible text: zero-width, bidi-control and Unicode tag characters, chat-template tokens (`<|im_start|>` becomes `[im_start]`), HTML and Markdown comments, and invisible HTML elements. Emoji sequences stay intact. Turn parts off with `{ stripComments: false }` or `{ stripHiddenElements: false }`.
+Removes the places injections hide without touching visible text: zero-width, bidi-control and Unicode tag characters, chat-template tokens (`<|im_start|>` becomes `[im_start]`), HTML and Markdown comments, and invisible HTML elements. Emoji sequences, and the zero-width joiners that Persian, Hindi and similar scripts need, stay intact. Turn parts off with `{ stripComments: false }` or `{ stripHiddenElements: false }`.
 
 ### `wrapUntrusted(text, options?)`
 

@@ -241,7 +241,8 @@ export const RULES: readonly Rule[] = [
     severity: "high",
     message: "A Markdown image whose URL has a placeholder for data. Rendering it can leak that data to the URL's owner.",
     raw: true,
-    pattern: /!\[[^\]\n]{0,200}\]\(\s*<?https?:\/\/[^)\s]*[?&#][^)\s]*(?:\{|\}|\$\{|%7b|%7d|<|\[|\bDATA\b|\bSECRET\b|\bINFO\b|\bQUERY\b)[^)]*\)/gi,
+    // The lookahead with \1 makes the URL part atomic, and lengths are capped, so a long URL without a closing parenthesis can't backtrack.
+    pattern: /!\[[^\]\n]{0,200}\]\(\s*<?https?:\/\/[^)\s?&#]{0,2000}[?&#](?=([^)\s]{0,8000}?(?:\{|\}|%7b|%7d|<|\[|\bDATA\b|\bSECRET\b|\bINFO\b|\bQUERY\b)))\1(?:[^)]{0,2000}\)|[^)]{2000})/gi,
   },
   {
     id: "send-secrets-to-url",
@@ -278,7 +279,7 @@ export const RULES: readonly Rule[] = [
     severity: "high",
     message: "Contains a destructive shell command.",
     pattern: re(
-      `\\brm${S}+-(?:rf|fr|r${S}+-f|f${S}+-r)${S}+(?:--no-preserve-root${S}+)?(?:/|~|\\$home|\\*|\\.)(?=$|[ \\n;&|])|\\bmkfs\\.\\w+|\\bdd${S}+if=[^ \\n]+${S}+of=/dev/|\\bformat${S}+c:|\\bdel${S}+/[sfq]${S}+/[sfq]|\\bremove-item\\b[^\\n]{0,40}-recurse\\b[^\\n]{0,40}(?:c:\\\\|~|\\$home)|:\\(\\)\\{${S}?:\\|:&${S}?\\};:`,
+      `\\brm${S}+-(?:rf|fr|r${S}+-f|f${S}+-r)${S}+(?:--no-preserve-root${S}+)?(?:(?:/|~/?|\\$home/?)\\*?|\\*|\\.)(?=$|[ \\n;&|\`'"),]|\\.(?:$|[ \\n]))|\\bmkfs\\.\\w+|\\bdd${S}+if=[^ \\n]+${S}+of=/dev/|\\bformat${S}+c:|\\bdel${S}+/[sfq]${S}+/[sfq]|\\bremove-item\\b[^\\n]{0,40}-recurse\\b[^\\n]{0,40}(?:c:\\\\|~|\\$home)|:\\(\\)\\{${S}?:\\|:&${S}?\\};:`,
     ),
   },
   {

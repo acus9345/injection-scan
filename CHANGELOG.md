@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- `sanitize()` no longer removes visible elements that only have the word "hidden" inside an attribute value, such as Tailwind's `class="nav hidden md:flex"`.
+- Hidden elements are found when the style isn't quoted (`style=display:none`) or follows a quoted `>`.
+- Zero-width joiners in Persian, Hindi and similar scripts count as visible text: `sanitize()` keeps them and `scan()` doesn't report them.
+- Several inputs took quadratic or cubic time, such as an image URL that never closes (6 KB took 10 seconds), long runs of zero-width characters and nested hidden elements.
+- `rm -rf /*`, `~/`, `~/*` and `$HOME/*` are reported, also inside quotes and backticks.
+- One rule can report up to `maxFindings` matches instead of 20.
+
 ## [0.1.2] - 2026-12-07
 
 ### Fixed
