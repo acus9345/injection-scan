@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.3] - 2026-12-27
 
 ### Fixed
 - `sanitize()` no longer removes visible elements that only have the word "hidden" inside an attribute value, such as Tailwind's `class="nav hidden md:flex"`.
